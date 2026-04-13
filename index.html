@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <title>RTOS HIL 工业级数字孪生</title>
+    <style>
+        /* 采用明亮的工业 CAD 风格背景 */
+        :root { --main-blue: #0078d7; --bg-light: #d1d8e0; --panel-bg: rgba(255, 255, 255, 0.85); --text-dark: #2c3e50; }
+        body { margin: 0; overflow: hidden; background-color: var(--bg-light); font-family: 'Segoe UI', system-ui, sans-serif; color: var(--text-dark); }
+        
+        /* 悬浮面板改为高对比度的浅色毛玻璃质感 */
+        .panel { position: absolute; background: var(--panel-bg); border: 1px solid #bdc3c7; border-radius: 6px; box-shadow: 0 8px 32px rgba(0,0,0,0.15); backdrop-filter: blur(10px); padding: 20px; }
+        .title { margin: 0 0 15px 0; font-size: 14px; color: #7f8c8d; text-transform: uppercase; letter-spacing: 1px; border-bottom: 1px solid #bdc3c7; padding-bottom: 8px; font-weight: 700; }
+        
+        #ctrl-panel { left: 20px; top: 20px; width: 280px; }
+        .input-row { display: flex; align-items: center; margin-bottom: 12px; }
+        .input-row label { width: 40px; font-weight: bold; color: var(--main-blue); }
+        .input-row input { flex: 1; background: #fff; border: 1px solid #95a5a6; color: #2c3e50; padding: 6px 10px; font-family: monospace; border-radius: 3px; outline: none; font-weight: bold; }
+        .input-row input:focus { border-color: var(--main-blue); box-shadow: 0 0 5px rgba(0, 120, 215, 0.3); }
+        button { width: 100%; background: var(--main-blue); color: #fff; border: none; padding: 10px; font-weight: bold; border-radius: 3px; cursor: pointer; transition: 0.2s; margin-top: 10px; letter-spacing: 1px;}
+        button:hover { background: #005a9e; }
+
+        #telemetry-panel { right: 20px; top: 20px; width: 350px; }
+        .data-grid { display: grid; grid-template-columns: 1fr auto; gap: 10px; margin-bottom: 20px; font-family: monospace; font-size: 16px; font-weight: bold; }
+        .data-val { color: var(--main-blue); }
+
+        /* 内核日志窗口保持暗色底，确保代码高亮清晰可读 */
+        #kernel-console { height: 250px; background: #1e1e1e; border: 1px solid #2d2d2d; border-radius: 4px; padding: 10px; font-family: 'Consolas', monospace; font-size: 12px; color: #d4d4d4; overflow-y: auto; display: flex; flex-direction: column; box-shadow: inset 0 0 10px rgba(0,0,0,0.5); }
+        .log-line { margin: 2px 0; line-height: 1.4; word-wrap: break-word; }
+        .log-system { color: #569cd6; } 
+        .log-axis { color: #ce9178; }   
+        
+        #ws-status { position: absolute; left: 20px; bottom: 20px; font-size: 12px; font-weight: bold; padding: 5px 10px; border-radius: 4px; background: rgba(255,255,255,0.8); border: 1px solid #ccc; }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+</head>
+<body>
+
+    <div id="ctrl-panel" class="panel">
+        <h2 class="title">G-Code 控制终端</h2>
+        <div class="input-row"><label>X</label><input type="number" id="inpX" value="90"></div>
+        <div class="input-row"><label>Y</label><input type="number" id="inpY" value="45"></div>
+        <div class="input-row"><label>Z</label><input type="number" id="inpZ" value="45"></div>
+        <button onclick="sendGCode()">执行插补指令</button>
+    </div>
+
+    <div id="telemetry-panel" class="panel">
+        <h2 class="title">硬件在环遥测 (HIL)</h2>
+        <div class="data-grid">
+            <div>J1_BASE (Yaw)</div><div class="data-val" id="valX">0.00°</div>
+            <div>J2_SHLD (Pitch)</div><div class="data-val" id="valY">0.00°</div>
+            <div>J3_ELBW (Pitch)</div><div class="data-val" id="valZ">0.00°</div>
+        </div>
+        <h2 class="title">FreeRTOS 底层内核日志</h2>
+        <div id="kernel-console"></div>
+    </div>
+
+    <div id="ws-status" style="color: #e74c3c;">WebSocket: OFFLINE</div>
+
+    <script>
+        // === 1. 场景初始化 ===
+        const scene = new THREE.Scene();
+        // 调整为明亮的 CAD 钢灰色背景
+        scene.background = new THREE.Color(0xd1d8e0); 
+        
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(40, 30, 50);
+        
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        // 增强阴影边缘平滑度
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap; 
+        document.body.appendChild(renderer.domElement);
+        
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.target.set(0, 10, 0);
+
+        // === 2. 影棚级明亮灯光 ===
+        // 提升环境光与平行光强度，消除模型的死黑暗部
+        scene.add(new THREE.AmbientLight(0xffffff, 0.85));
+        const spotLight = new THREE.SpotLight(0xffffff, 1.5);
+        spotLight.position.set(20, 50, 30);
+        spotLight.castShadow = true;
+        scene.add(spotLight);
+        
+        // 网格线调整为浅色主题适配的颜色
+        scene.add(new THREE.GridHelper(100, 50, 0x95a5a6, 0xbdc3c7));
+
+        // === 3. 高仿蓝色伺服机械臂建模 ===
+        const matBlueAlu = new THREE.MeshPhysicalMaterial({ color: 0x0066cc, metalness: 0.8, roughness: 0.3, clearcoat: 0.5 });
+        const matBlackServo = new THREE.MeshPhysicalMaterial({ color: 0x222222, metalness: 0.3, roughness: 0.8 });
+
+        const robot = new THREE.Group();
+        scene.add(robot);
+
+        const base = new THREE.Mesh(new THREE.CylinderGeometry(5, 6, 2, 32), matBlackServo);
+        base.position.y = 1; base.castShadow = true;
+        robot.add(base);
+
+        const j1Node = new THREE.Group();
+        j1Node.position.y = 2;
+        robot.add(j1Node);
+        
+        const baseBracket = new THREE.Mesh(new THREE.BoxGeometry(6, 4, 4), matBlueAlu);
+        baseBracket.position.y = 2; baseBracket.castShadow = true;
+        j1Node.add(baseBracket);
+
+        const j2Node = new THREE.Group();
+        j2Node.position.y = 4;
+        j1Node.add(j2Node);
+        
+        const servo1 = new THREE.Mesh(new THREE.CylinderGeometry(2, 2, 5, 32), matBlackServo);
+        servo1.rotation.x = Math.PI / 2; servo1.castShadow = true;
+        j2Node.add(servo1);
+        
+        const upperArm = new THREE.Mesh(new THREE.BoxGeometry(2, 14, 3), matBlueAlu);
+        upperArm.position.set(2, 7, 0); 
+        upperArm.castShadow = true;
+        j2Node.add(upperArm);
+
+        const j3Node = new THREE.Group();
+        j3Node.position.set(0, 14, 0); 
+        j2Node.add(j3Node);
+        
+        const servo2 = new THREE.Mesh(new THREE.CylinderGeometry(1.8, 1.8, 4.5, 32), matBlackServo);
+        servo2.rotation.x = Math.PI / 2; servo2.castShadow = true;
+        j3Node.add(servo2);
+        
+        const foreArm = new THREE.Mesh(new THREE.BoxGeometry(1.5, 12, 2), matBlueAlu);
+        foreArm.position.set(-1.5, 6, 0); 
+        foreArm.castShadow = true;
+        j3Node.add(foreArm);
+
+        const clawBase = new THREE.Mesh(new THREE.BoxGeometry(3, 1.5, 3), matBlackServo);
+        clawBase.position.set(-1.5, 12.75, 0);
+        j3Node.add(clawBase);
+
+        // === 4. WebSocket 通信与渲染 ===
+        let targetAngles = { X: 0, Y: 0, Z: 0 };
+        let currentAngles = { X: 0, Y: 0, Z: 0 };
+
+        const ws = new WebSocket('ws://localhost:8765');
+        const statusEl = document.getElementById('ws-status');
+        const consoleEl = document.getElementById('kernel-console');
+
+        ws.onopen = () => { statusEl.innerText = "WS: ONLINE"; statusEl.style.color = "#27ae60"; };
+        ws.onclose = () => { statusEl.innerText = "WS: OFFLINE"; statusEl.style.color = "#e74c3c"; };
+        
+        ws.onmessage = (event) => {
+            const payload = JSON.parse(event.data);
+            
+            if(payload.type === 'telemetry') {
+                targetAngles.X = THREE.MathUtils.degToRad(payload.data.X);
+                targetAngles.Y = THREE.MathUtils.degToRad(payload.data.Y);
+                targetAngles.Z = THREE.MathUtils.degToRad(payload.data.Z);
+                
+                document.getElementById('valX').innerText = payload.data.X.toFixed(2) + '°';
+                document.getElementById('valY').innerText = payload.data.Y.toFixed(2) + '°';
+                document.getElementById('valZ').innerText = payload.data.Z.toFixed(2) + '°';
+            } 
+            else if(payload.type === 'log') {
+                const div = document.createElement('div');
+                div.className = 'log-line';
+                if(payload.data.includes('Sync')) div.classList.add('log-system');
+                else if(payload.data.includes('Axis')) div.classList.add('log-axis');
+                
+                div.innerText = payload.data;
+                consoleEl.appendChild(div);
+                consoleEl.scrollTop = consoleEl.scrollHeight;
+            }
+        };
+
+        window.sendGCode = function() {
+            if(ws.readyState === WebSocket.OPEN) {
+                const cmd = `X${document.getElementById('inpX').value} Y${document.getElementById('inpY').value} Z${document.getElementById('inpZ').value}`;
+                ws.send(JSON.stringify({ command: cmd }));
+            }
+        };
+
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+
+            // 运动平滑系数：由 0.3 提升至 0.85，运动响应极快且平滑
+            const LERP_FACTOR = 0.85; 
+            currentAngles.X += (targetAngles.X - currentAngles.X) * LERP_FACTOR;
+            currentAngles.Y += (targetAngles.Y - currentAngles.Y) * LERP_FACTOR;
+            currentAngles.Z += (targetAngles.Z - currentAngles.Z) * LERP_FACTOR;
+
+            j1Node.rotation.y = currentAngles.X;
+            j2Node.rotation.z = currentAngles.Y;
+            j3Node.rotation.z = currentAngles.Z;
+
+            renderer.render(scene, camera);
+        }
+        animate();
+    </script>
+</body>
+</html>
